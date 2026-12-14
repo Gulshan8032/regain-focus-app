@@ -1,0 +1,441 @@
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "RegainFocus"
+include(":app")plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=officialplugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.regain.focusblocker"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.regain.focusblocker"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
+}<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
+
+    <application
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.Material3.Dark.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".BlockShieldActivity"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:theme="@style/Theme.Material3.Dark.NoActionBar" />
+
+        <service
+            android:name=".RegainBlockerService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+    </application>
+</manifest><resources>
+    <string name="app_name">Regain Focus</string>
+    <string name="accessibility_service_description">Blocks distracting apps during scheduled blackout hours and filters Reels/Shorts.</string>
+</resources><?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewScrolled"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="50" />package com.regain.focusblocker
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Calendar
+
+data class AppBlockRule(
+    val packageName: String,
+    val appName: String,
+    val blackoutEnabled: Boolean,
+    val startHour: Int,
+    val startMinute: Int,
+    val endHour: Int,
+    val endMinute: Int,
+    val activeDays: Set<Int>,
+    val dailyLimitMinutes: Int,
+    val strictMode: Boolean
+)
+
+object RuleRepository {
+    private const val PREFS = "regain_rules_prefs"
+    private const val KEY_RULES = "app_rules"
+    private const val KEY_BLOCK_REELS = "block_reels_shorts"
+    private const val KEY_FOCUS_END_MS = "focus_session_end_ms"
+
+    fun saveRules(context: Context, rules: List<AppBlockRule>) {
+        val arr = JSONArray()
+        rules.forEach { r ->
+            arr.put(JSONObject().apply {
+                put("pkg", r.packageName)
+                put("name", r.appName)
+                put("enabled", r.blackoutEnabled)
+                put("sh", r.startHour)
+                put("sm", r.startMinute)
+                put("eh", r.endHour)
+                put("em", r.endMinute)
+                put("days", JSONArray(r.activeDays.toList()))
+                put("limit", r.dailyLimitMinutes)
+                put("strict", r.strictMode)
+            })
+        }
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_RULES, arr.toString()).apply()
+    }
+
+    fun getRules(context: Context): List<AppBlockRule> {
+        val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_RULES, null) ?: return defaultRules()
+        val arr = JSONArray(raw)
+        val list = mutableListOf<AppBlockRule>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val daysArr = o.getJSONArray("days")
+            val days = mutableSetOf<Int>()
+            for (d in 0 until daysArr.length()) days.add(daysArr.getInt(d))
+            list.add(
+                AppBlockRule(
+                    packageName = o.getString("pkg"),
+                    appName = o.getString("name"),
+                    blackoutEnabled = o.getBoolean("enabled"),
+                    startHour = o.getInt("sh"),
+                    startMinute = o.getInt("sm"),
+                    endHour = o.getInt("eh"),
+                    endMinute = o.getInt("em"),
+                    activeDays = days,
+                    dailyLimitMinutes = o.getInt("limit"),
+                    strictMode = o.getBoolean("strict")
+                )
+            )
+        }
+        return list
+    }
+
+    fun isBlockedRightNow(context: Context, packageName: String, usedMinutesToday: Int): BlockReason? {
+        val focusEnd = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getLong(KEY_FOCUS_END_MS, 0L)
+        val rule = getRules(context).find { it.packageName == packageName } ?: return null
+
+        if (System.currentTimeMillis() < focusEnd) {
+            return BlockReason("Active Focus Session", rule.strictMode, rule.appName)
+        }
+
+        if (rule.blackoutEnabled && isWithinBlackoutWindow(rule)) {
+            val windowStr = String.format(
+                "%02d:%02d – %02d:%02d",
+                rule.startHour, rule.startMinute, rule.endHour, rule.endMinute
+            )
+            return BlockReason("Cannot Run Time ($windowStr)", rule.strictMode, rule.appName)
+        }
+
+        if (rule.dailyLimitMinutes > 0 && usedMinutesToday >= rule.dailyLimitMinutes) {
+            return BlockReason("Daily Limit (${rule.dailyLimitMinutes}m) Reached", rule.strictMode, rule.appName)
+        }
+        return null
+    }
+
+    private fun isWithinBlackoutWindow(rule: AppBlockRule): Boolean {
+        val now = Calendar.getInstance()
+        val today = now.get(Calendar.DAY_OF_WEEK)
+        if (!rule.activeDays.contains(today)) return false
+
+        val currentMins = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+        val startMins = rule.startHour * 60 + rule.startMinute
+        val endMins = rule.endHour * 60 + rule.endMinute
+
+        return if (startMins <= endMins) {
+            currentMins in startMins until endMins
+        } else {
+            currentMins >= startMins || currentMins < endMins
+        }
+    }
+
+    fun isReelsBlockingEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_BLOCK_REELS, true)
+
+    fun setReelsBlocking(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_BLOCK_REELS, enabled).apply()
+    }
+
+    fun startFocusTimer(context: Context, durationMinutes: Int) {
+        val endMs = System.currentTimeMillis() + durationMinutes * 60_000L
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putLong(KEY_FOCUS_END_MS, endMs).apply()
+    }
+
+    private fun defaultRules() = listOf(
+        AppBlockRule("com.instagram.android", "Instagram", true, 22, 0, 7, 0, setOf(1,2,3,4,5,6,7), 30, true),
+        AppBlockRule("com.google.android.youtube", "YouTube", true, 9, 0, 17, 0, setOf(2,3,4,5,6), 45, false),
+        AppBlockRule("com.snapchat.android", "Snapchat", true, 21, 30, 8, 0, setOf(1,2,3,4,5,6,7), 20, true)
+    )
+}
+
+data class BlockReason(val reason: String, val isStrict: Boolean, val appName: String)package com.regain.focusblocker
+
+import android.accessibilityservice.AccessibilityService
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import java.util.Calendar
+
+class RegainBlockerService : AccessibilityService() {
+
+    private var lastTriggerMs = 0L
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (pkg == packageName || pkg == "com.android.systemui") return
+
+        val usedMins = getTodayUsageMinutes(pkg)
+        val blockReason = RuleRepository.isBlockedRightNow(this, pkg, usedMins)
+        if (blockReason != null) {
+            enforceAppBlock(blockReason)
+            return
+        }
+
+        if (RuleRepository.isReelsBlockingEnabled(this)) {
+            val root = rootInActiveWindow ?: return
+            if (pkg == "com.instagram.android" && hasNodeId(root, "com.instagram.android:id/clips_viewer_view_pager")) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            } else if (pkg == "com.google.android.youtube" && hasNodeId(root, "com.google.android.youtube:id/reel_watch_fragment_root")) {
+                performGlobalAction(GLOBAL_ACTION_BACK)
+            }
+        }
+    }
+
+    private fun enforceAppBlock(reason: BlockReason) {
+        val now = System.currentTimeMillis()
+        if (now - lastTriggerMs < 800L) return
+        lastTriggerMs = now
+
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        val intent = Intent(this, BlockShieldActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra("APP_NAME", reason.appName)
+            putExtra("REASON", reason.reason)
+            putExtra("STRICT", reason.isStrict)
+        }
+        startActivity(intent)
+    }
+
+    private fun hasNodeId(root: AccessibilityNodeInfo, viewId: String): Boolean {
+        val nodes = root.findAccessibilityNodeInfosByViewId(viewId)
+        return !nodes.isNullOrEmpty()
+    }
+
+    private fun getTodayUsageMinutes(targetPkg: String): Int {
+        val usm = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+        }
+        val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, cal.timeInMillis, System.currentTimeMillis())
+        val totalMs = stats?.find { it.packageName == targetPkg }?.totalTimeInForeground ?: 0L
+        return (totalMs / 60_000L).toInt()
+    }
+
+    override fun onInterrupt() {}
+}package com.regain.focusblocker
+
+import android.content.Intent
+import android.os.Bundle
+import android.os.CountDownTimer
+import android.provider.Settings
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.Switch
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+
+class MainActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 64, 48, 48)
+        }
+
+        val title = TextView(this).apply {
+            text = "Regain: App & Time Controller"
+            textSize = 22f
+        }
+
+        val btnAccessibility = Button(this).apply {
+            text = "1. Enable App Blocker (Accessibility Service)"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+        }
+
+        val btnUsage = Button(this).apply {
+            text = "2. Enable Screen Time Access (Usage Stats)"
+            setOnClickListener { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
+        }
+
+        val switchReels = Switch(this).apply {
+            text = "Block Instagram Reels & YouTube Shorts"
+            isChecked = RuleRepository.isReelsBlockingEnabled(this@MainActivity)
+            setOnCheckedChangeListener { _, checked ->
+                RuleRepository.setReelsBlocking(this@MainActivity, checked)
+            }
+        }
+
+        val btnFocus = Button(this).apply {
+            text = "Start 25-Min Strict Focus Lock"
+            setOnClickListener { RuleRepository.startFocusTimer(this@MainActivity, 25) }
+        }
+
+        layout.addView(title)
+        layout.addView(btnAccessibility)
+        layout.addView(btnUsage)
+        layout.addView(switchReels)
+        layout.addView(btnFocus)
+        setContentView(layout)
+    }
+}
+
+class BlockShieldActivity : AppCompatActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val appName = intent.getStringExtra("APP_NAME") ?: "App"
+        val reason = intent.getStringExtra("REASON") ?: "Blocked by Regain"
+        val isStrict = intent.getBooleanExtra("STRICT", false)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(64, 140, 64, 64)
+        }
+
+        val header = TextView(this).apply {
+            text = "$appName is Blocked\n$reason"
+            textSize = 22f
+        }
+
+        val countdownText = TextView(this).apply {
+            text = if (isStrict) "Strict Mode Active — Cannot bypass until schedule ends."
+                   else "Take a deep breath... 10s"
+            textSize = 16f
+        }
+
+        val btnBack = Button(this).apply {
+            text = "Return to Focus"
+            setOnClickListener {
+                startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME))
+                finish()
+            }
+        }
+
+        layout.addView(header)
+        layout.addView(countdownText)
+        layout.addView(btnBack)
+        setContentView(layout)
+
+        if (!isStrict) {
+            object : CountDownTimer(10_000, 1_000) {
+                override fun onTick(ms: Long) {
+                    countdownText.text = "Mindful pause: ${ms / 1000}s remaining..."
+                }
+                override fun onFinish() {
+                    countdownText.text = "Stay focused—close this screen to return home."
+                }
+            }.start()
+        }
+    }
+}name: Build Regain Android APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RegainFocus-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
